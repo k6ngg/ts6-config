@@ -1,0 +1,22 @@
+# Copie este arquivo para terraform.tfvars e preencha os seus valores:
+# cp terraform.tfvars.example terraform.tfvars
+
+aws_region         = "sa-east-1"
+project_name       = "ts6-ondemand"
+instance_type      = "c7i-flex.large"
+ebs_volume_size_gb = 20
+
+# Senha/PIN que você e seus amigos vão digitar no link web para ligar o TS6
+wake_pin = "TROQUE-POR-UM-PIN-SECRETO"
+
+# DuckDNS (https://www.duckdns.org) - pode informar só o nome ou o domínio completo
+duckdns_domain = "seunome"
+duckdns_token  = "00000000-0000-0000-0000-000000000000"
+
+# Auto-shutdown quando vazio
+boot_grace_minutes           = 20
+idle_minutes_before_shutdown = 30
+
+# Alerta opcional de orçamento mensal AWS (deixe vazio se não quiser alerta por e-mail)
+budget_alert_email = ""
+budget_limit_usd   = "30.0"
