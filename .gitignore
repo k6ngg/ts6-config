@@ -1,0 +1,22 @@
+# Terraform local state and cache
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Secrets and local configuration
+terraform.tfvars
+*.auto.tfvars
+
+# Generated Lambda build archive and Python cache
+.build/
+*.zip
+__pycache__/
+*.py[cod]
