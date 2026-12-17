@@ -1,0 +1,264 @@
+#!/bin/bash
+set -euxo pipefail
+
+# -----------------------------------------------------------------------------
+# 1. Configuração segura de ambiente (/etc/ts6/config.env)
+# -----------------------------------------------------------------------------
+mkdir -p /etc/ts6 /opt/ts6
+chmod 700 /etc/ts6
+
+cat <<EOF > /etc/ts6/config.env
+PROJECT_NAME="${project_name}"
+AWS_REGION="${aws_region}"
+IDLE_MINUTES="${idle_minutes_before_shutdown}"
+BOOT_GRACE_MINUTES="${boot_grace_minutes}"
+DUCKDNS_SUBDOMAIN="${duckdns_subdomain}"
+DUCKDNS_TOKEN="${duckdns_token}"
+EOF
+chmod 600 /etc/ts6/config.env
+
+# -----------------------------------------------------------------------------
+# 2. Otimização de buffers UDP do kernel para voz em tempo real (TeamSpeak 6)
+# -----------------------------------------------------------------------------
+cat <<'EOF' > /etc/sysctl.d/99-ts6-udp.conf
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+vm.swappiness = 10
+EOF
+sysctl --system
+
+# Cria 1 GiB de swap em SSD como margem extra de segurança
+if [ ! -f /swapfile ]; then
+  fallocate -l 1G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+fi
+
+# -----------------------------------------------------------------------------
+# 3. Instalação e ativação do Docker
+# -----------------------------------------------------------------------------
+dnf install -y docker
+systemctl enable --now docker
+
+# -----------------------------------------------------------------------------
+# 4. Serviço de atualização automática do DuckDNS a cada boot
+# -----------------------------------------------------------------------------
+cat <<'EOF' > /usr/local/bin/ts6-ddns.sh
+#!/bin/bash
+set -euo pipefail
+source /etc/ts6/config.env
+
+if [ -z "$DUCKDNS_SUBDOMAIN" ] || [ -z "$DUCKDNS_TOKEN" ]; then
+  logger -t ts6-ddns "DuckDNS não configurado; pulando atualização."
+  exit 0
+fi
+
+IMDS_TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
+
+PUBLIC_IP=""
+if [ -n "$IMDS_TOKEN" ]; then
+  PUBLIC_IP=$(curl -fsS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    "http://169.254.169.254/latest/meta-data/public-ipv4" || true)
+fi
+
+if [ -z "$PUBLIC_IP" ]; then
+  PUBLIC_IP=$(curl -fsS --max-time 10 "https://checkip.amazonaws.com" | tr -d '[:space:]')
+fi
+
+RESPONSE=$(curl -fsS --retry 3 --retry-delay 3 \
+  "https://www.duckdns.org/update?domains=$DUCKDNS_SUBDOMAIN&token=$DUCKDNS_TOKEN&ip=$PUBLIC_IP")
+
+logger -t ts6-ddns "DuckDNS ($DUCKDNS_SUBDOMAIN.duckdns.org -> $PUBLIC_IP): $RESPONSE"
+EOF
+chmod 700 /usr/local/bin/ts6-ddns.sh
+
+cat <<'EOF' > /etc/systemd/system/ts6-ddns.service
+[Unit]
+Description=Atualiza IP público do servidor TeamSpeak 6 no DuckDNS e aplica fast-reject TSDNS
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=-/usr/sbin/nft add table inet ts6_fastreject
+ExecStartPre=-/usr/sbin/nft 'add chain inet ts6_fastreject input { type filter hook input priority 0 ; }'
+ExecStartPre=-/usr/sbin/nft add rule inet ts6_fastreject input tcp dport 41144 reject with tcp reset
+ExecStart=/usr/local/bin/ts6-ddns.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now ts6-ddns.service
+
+# -----------------------------------------------------------------------------
+# 5. Deploy do container oficial TeamSpeak 6 Server (ARM64)
+# -----------------------------------------------------------------------------
+docker volume create teamspeak-data
+ln -sfn /var/lib/docker/volumes/teamspeak-data/_data /opt/ts6/data
+
+if ! docker ps -a --format '{{.Names}}' | grep -qx 'teamspeak6-server'; then
+  docker pull teamspeaksystems/teamspeak6-server:latest
+  docker run -d \
+    --name teamspeak6-server \
+    --restart unless-stopped \
+    --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --pids-limit 256 \
+    --log-opt max-size=20m \
+    --log-opt max-file=3 \
+    -p 9987:9987/udp \
+    -p 30033:30033/tcp \
+    -e TSSERVER_LICENSE_ACCEPTED=accept \
+    -v teamspeak-data:/var/tsserver/ \
+    teamspeaksystems/teamspeak6-server:latest
+fi
+
+# -----------------------------------------------------------------------------
+# 6. Captura automática do Server Admin Privilege Key no primeiro boot -> SSM
+# -----------------------------------------------------------------------------
+cat <<'EOF' > /usr/local/bin/ts6-capture-key.sh
+#!/bin/bash
+set -euo pipefail
+source /etc/ts6/config.env
+
+PARAM_NAME="/$PROJECT_NAME/admin_privilege_key"
+
+# Se já existe no SSM Parameter Store, não sobrescreve
+if aws ssm get-parameter --region "$AWS_REGION" --name "$PARAM_NAME" >/dev/null 2>&1; then
+  exit 0
+fi
+
+for _ in $(seq 1 30); do
+  LOGS=$(docker logs teamspeak6-server 2>&1 || true)
+  if echo "$LOGS" | grep -qiE "(privilege key|token=|serveradmin)"; then
+    echo "$LOGS" > /opt/ts6/initial_bootstrap.log
+    chmod 600 /opt/ts6/initial_bootstrap.log
+
+    EXTRACTED=$(echo "$LOGS" | grep -iE "(privilege key|token=|apikey|password|loginname)" | tail -n 15)
+    if [ -z "$EXTRACTED" ]; then
+      EXTRACTED=$(echo "$LOGS" | tail -n 25)
+    fi
+
+    aws ssm put-parameter \
+      --region "$AWS_REGION" \
+      --name "$PARAM_NAME" \
+      --type "SecureString" \
+      --value "$EXTRACTED" \
+      --overwrite >/dev/null
+
+    logger -t ts6-bootstrap "Credenciais iniciais do TS6 salvas em $PARAM_NAME no SSM."
+    exit 0
+  fi
+  sleep 3
+done
+
+logger -t ts6-bootstrap "Aviso: não foi possível detectar o Privilege Key nos primeiros 90s; verifique 'docker logs teamspeak6-server'."
+EOF
+chmod 700 /usr/local/bin/ts6-capture-key.sh
+/usr/local/bin/ts6-capture-key.sh &
+
+# -----------------------------------------------------------------------------
+# 7. Monitor de ociosidade UDP (Auto-Shutdown quando não há clientes conectados)
+# -----------------------------------------------------------------------------
+cat <<'EOF' > /usr/local/bin/ts6-idle-check.sh
+#!/bin/bash
+set -euo pipefail
+source /etc/ts6/config.env
+
+STATE_DIR="/run/ts6-idle"
+mkdir -p "$STATE_DIR"
+
+UPTIME_SEC=$(awk '{print int($1)}' /proc/uptime)
+UPTIME_MIN=$((UPTIME_SEC / 60))
+
+PID=$(docker inspect -f '{{.State.Pid}}' teamspeak6-server 2>/dev/null || echo "0")
+if [ "$PID" -le 1 ] || [ ! -r "/proc/$PID/net/snmp" ]; then
+  logger -t ts6-autoshutdown "Container teamspeak6-server ainda não está em execução (uptime=$${UPTIME_MIN}m)."
+  exit 0
+fi
+
+read -r CUR_IN CUR_OUT < <(awk '
+  /^Udp:/ {
+    if (!hdr) {
+      for (i = 1; i <= NF; i++) col[$i] = i
+      hdr = 1
+    } else {
+      print $(col["InDatagrams"]), $(col["OutDatagrams"])
+    }
+  }
+' "/proc/$PID/net/snmp")
+
+if [ ! -f "$STATE_DIR/counters" ]; then
+  echo "$CUR_IN $CUR_OUT 0" > "$STATE_DIR/counters"
+  logger -t ts6-autoshutdown "Monitor iniciado (in=$CUR_IN, out=$CUR_OUT, uptime=$${UPTIME_MIN}m)."
+  exit 0
+fi
+
+read -r PREV_IN PREV_OUT IDLE_MIN < "$STATE_DIR/counters"
+
+DELTA_IN=$((CUR_IN - PREV_IN))
+DELTA_OUT=$((CUR_OUT - PREV_OUT))
+if [ "$DELTA_IN" -lt 0 ] || [ "$DELTA_OUT" -lt 0 ]; then
+  DELTA_IN=0
+  DELTA_OUT=0
+fi
+
+# Um cliente TS6 conectado (mesmo mutado) troca ~300+ pacotes UDP bidirecionais a cada 5 min.
+# Limiar >= 25 em ambas as direções ignora varreduras aleatórias da internet (Shodan/scans).
+if [ "$DELTA_IN" -ge 25 ] && [ "$DELTA_OUT" -ge 25 ]; then
+  IDLE_MIN=0
+  echo "$CUR_IN $CUR_OUT $IDLE_MIN" > "$STATE_DIR/counters"
+  logger -t ts6-autoshutdown "Clientes ativos no TS6 (udp_in=+$DELTA_IN, udp_out=+$DELTA_OUT). Timer ocioso zerado."
+  exit 0
+fi
+
+IDLE_MIN=$((IDLE_MIN + 5))
+echo "$CUR_IN $CUR_OUT $IDLE_MIN" > "$STATE_DIR/counters"
+
+if [ "$UPTIME_MIN" -lt "$BOOT_GRACE_MINUTES" ]; then
+  logger -t ts6-autoshutdown "Sem clientes (ocioso=$${IDLE_MIN}m), mas dentro da carência pós-boot ($${UPTIME_MIN}/$${BOOT_GRACE_MINUTES}m)."
+  exit 0
+fi
+
+if [ "$IDLE_MIN" -ge "$IDLE_MINUTES" ]; then
+  logger -t ts6-autoshutdown "Servidor ocioso por $${IDLE_MIN}m (limite=$${IDLE_MINUTES}m). Desligando instância para economizar créditos..."
+  /sbin/shutdown -h now "TeamSpeak 6 auto-shutdown after $${IDLE_MIN} minutes idle"
+else
+  logger -t ts6-autoshutdown "Sem clientes conectados: $${IDLE_MIN}/$${IDLE_MINUTES}m até o desligamento automático."
+fi
+EOF
+chmod 700 /usr/local/bin/ts6-idle-check.sh
+
+cat <<'EOF' > /etc/systemd/system/ts6-autoshutdown.service
+[Unit]
+Description=Verifica atividade de clientes no TeamSpeak 6 para auto-shutdown
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ts6-idle-check.sh
+EOF
+
+cat <<'EOF' > /etc/systemd/system/ts6-autoshutdown.timer
+[Unit]
+Description=Executa verificação de ociosidade do TeamSpeak 6 a cada 5 minutos
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now ts6-autoshutdown.timer
